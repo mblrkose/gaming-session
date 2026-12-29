@@ -1,0 +1,50 @@
+[package]
+name = "gaming-session"
+version = "0.1.0"
+edition = "2024"
+description = "Close a set of background apps before gaming and bring them back afterwards, silently."
+
+[dependencies]
+eframe = { version = "0.38.0", default-features = false, features = ["glow", "default_fonts"] }
+egui = { version = "0.38.0", default-features = false, features = ["default_fonts"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+# Already in the tree through eframe's image dependency, so a direct edge adds
+# no weight; used only by `--screenshot` to write the PNG.
+png = "0.18"
+windows = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_UI_Shell_Common",
+    "Win32_System_Registry",
+    "Win32_System_Com",
+    "Win32_System_Environment",
+    "Wdk_System_Threading",
+    "Win32_Storage_Packaging_Appx",
+    "Win32_System_RemoteDesktop",
+] }
+
+# Weight is the point of this app: one small self-contained exe, no runtime DLLs
+# shipped beside it, and no debug symbols in the artifact.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+incremental = false
+
+# Optimise dependencies even in a dev build, so the UI stays smooth without
+# paying release build times on every edit.
+[profile.dev.package."*"]
+opt-level = 2
