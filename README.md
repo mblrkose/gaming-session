@@ -39,7 +39,7 @@ Store apps such as WhatsApp and Raycast cannot be started from their exe path, s
 
 ## Memory and CPU
 
-The window is a plain egui/glow app, so while it is visible it holds the usual GPU and font resources for a desktop GUI. The moment it is hidden in the tray or minimised, the periodic process scan pauses, the working set is handed back to Windows and the process lowers its memory priority. In practice it drops from around 80 MB while open to roughly 15-25 MB of working set while hidden, with no measurable CPU use until something wakes it.
+The window is a plain egui/glow app, so while it is visible it holds the usual GPU and font resources for a desktop GUI. The moment it is hidden in the tray or minimised, the periodic process scan pauses, the working set is handed back to Windows and the process lowers its memory priority. In practice it drops from around 80 MB while open to roughly 15-25 MB of working set while hidden, and its CPU use falls to under one percent - the hidden window only wakes on a slow timer to notice if it was shown again.
 
 While hidden, the app only wakes for the tray icon and the global hotkey.
 

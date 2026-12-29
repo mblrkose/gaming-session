@@ -20,7 +20,7 @@ Then:
 
 ```powershell
 cargo build --release      # ~5.8 MB exe in target\release\
-cargo test                 # 31 unit tests, no GUI needed
+cargo test                 # 33 unit tests, no GUI needed
 cargo check                # fast feedback loop
 ```
 
@@ -57,7 +57,19 @@ Five modules, in dependency order:
 - **`session.rs`** — sequences a session. Captures and persists each spec **before** closing that app, so a crash mid-session cannot lose the restore list. On next launch `recover_if_needed` restores anything stranded. `open_selected` reopens only the selected apps that are not running, looking the spec up in the active session first, then `known.json`, then startup entries.
 - **`app.rs` / `tray.rs` / `hotkey.rs`** — front end. Closing and relaunching run on worker threads and report results over a channel; the UI polls and never blocks. Closing the window hides to the tray; only Quit exits.
 
-Ordering: startup programs first, then background apps, then the rest. Within startup: running apps that have a tray icon, then running apps, then not running. Within background apps: tray apps first, then alphabetical. A process is "background" only when it has no visible titled window (Firefox/Zen with a window is not). Rows show **Close** on every row, dimmed when the app is not running or cannot be closed (protected name or another session); **Open** is shown when the app is not running and dimmed when it is. The header's **Open apps** is enabled whenever any selected app is closed, even if others are open.
+Ordering: one list rebuilt by `App::rebuild_list` with five priority groups (`Kind` in `src/app.rs`), shown in this order: **Tray** (running with a promoted tray icon, blue), **StartupRunning** (startup program running now, green), **Open** (other running apps, default colour), **StartupClosed** (startup program not running, amber), **Closed** (selected or remembered app not running, amber). Each row gets a coloured dot (tray icon) or square (has a window) and the panel draws a heading at each group boundary in Priority sort. The Sort box switches to Name (A-Z) or Running first. `rebuild_rows` still computes `background`/`others` for the classification hint, but the panel renders `rows`. A process counts as background only when it has no visible titled window. Rows show **Close** on every row, dimmed when the app is not running or cannot be closed (protected name or another session); **Open** is shown when the app is not running and dimmed when it is. The header's **Open apps** is enabled whenever any selected app is closed, even if others are open.
+
+### Idle memory while hidden in the tray
+
+The app trims its own working set when the window hides to the tray (forced or heavy closes). `win::trim_working_set()` calls `SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX)` and `win::set_memory_priority_low()` lowers `ProcessMemoryPriority`. The periodic process scan is paused while `App::window_asleep` is true, and a hidden window is checked on a 1.5 s `logic()` heartbeat (`App::sleep_heartbeat`) only to notice whether it was shown again from outside. `win::main_window_visible()` is the source of truth for hidden state, because egui's `ViewportInfo::visible()` does not flip on a `ShowWindow(SW_HIDE)` hide and egui-winit never sets `ViewportInfo::visible` from occlusion on Windows. Raising a hidden instance from a second launch needs `runas` elevation (UIPI blocks an unelevated `ShowWindow` from showing an elevated window), and `focus_existing_instance` does a `ShowWindow(SW_HIDE)` then `ShowWindow(SW_SHOWNOACTIVATE)` pair because winit's own hide only clears its `WindowFlags::VISIBLE` bit and leaves `WS_VISIBLE` set on the window.
+
+### Startup activity outside Run keys
+
+`win::shortcut_targets()` walks desktop and Start Menu `.lnk` files so the `shortcut` flag on a row can mark a process as an app the user chose to install.
+
+### Reopening apps whose window is genuinely hidden
+
+For apps like MultiPath that keep a hidden window in the tray when started with `--autostart`, the captured args (`--autostart`) are what the app expects for a silent start. If a reopened app's window stays invisible or clicking its icon does nothing, the app's own single-instance logic is the cause and cannot be fixed from outside.
 
 Some Windows behaviours that look like mistakes without context:
 
