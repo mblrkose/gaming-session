@@ -1615,3 +1615,28 @@ impl eframe::App for App {
         });
     }
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kind_order_puts_tray_first_and_closed_last() {
+        let mut kinds = vec![Kind::Closed, Kind::Open, Kind::StartupClosed, Kind::Tray, Kind::StartupRunning];
+        kinds.sort();
+        assert_eq!(
+            kinds,
+            vec![Kind::Tray, Kind::StartupRunning, Kind::Open, Kind::StartupClosed, Kind::Closed]
+        );
+    }
+
+    #[test]
+    fn sort_mode_labels_are_distinct() {
+        let labels: Vec<&str> = [SortMode::Priority, SortMode::Name, SortMode::RunningFirst]
+            .iter()
+            .map(|m| m.label())
+            .collect();
+        let mut unique = labels.clone();
+        unique.dedup();
+        assert_eq!(unique.len(), labels.len());
+    }
+}
