@@ -215,15 +215,18 @@ impl ActiveSession {
 /// family plus the path inside the package instead, or every update silently
 /// broke the link to a tracked app.
 pub fn same_exe(a: &str, b: &str) -> bool {
-    let norm = |s: &str| s.replace('/', "\\").to_lowercase();
-    let (na, nb) = (norm(a), norm(b));
-    if na == nb {
-        return true;
-    }
-    match (winapps_key(&na), winapps_key(&nb)) {
-        (Some(ka), Some(kb)) => ka == kb,
-        _ => false,
-    }
+    exe_key(a) == exe_key(b)
+}
+
+/// One canonical identity string for an executable path: the lowercased path,
+/// or for a packaged app the package family plus the path inside the package.
+///
+/// `same_exe` is `exe_key(a) == exe_key(b)`. Calling this once per path and
+/// comparing keys is how the UI checks hundreds of paths per frame without
+/// re-normalising the same strings over and over.
+pub fn exe_key(exe: &str) -> String {
+    let lower = exe.replace('/', "\\").to_lowercase();
+    winapps_key(&lower).unwrap_or(lower)
 }
 
 /// Package family name of a packaged app's executable path, e.g.

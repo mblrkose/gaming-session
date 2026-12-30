@@ -23,7 +23,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible,
     SW_HIDE,
     SW_RESTORE, SetForegroundWindow, SetWindowPos, ShowWindow, HWND_NOTOPMOST, HWND_TOPMOST,
     SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
@@ -102,22 +103,57 @@ pub fn current_session() -> u32 {
     sid
 }
 
-/// Is this process's main window actually on screen (not hidden to the tray
-/// and not minimised)?
+/// Our own top-level main window (the eframe window), found once and kept.
 ///
-/// egui's own viewport "visible" flag only reflects minimised/occluded state and
-/// never learns about a window hidden with `ShowWindow(SW_HIDE)`, so this asks
-/// Windows directly.
-pub fn main_window_visible() -> bool {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static ANSWER: AtomicBool = AtomicBool::new(true);
+/// A full `EnumWindows` pass is surprisingly expensive on a busy desktop
+/// (100-200 ms when many windows belong to other processes), and this used to
+/// be called every frame by the visibility watcher, which made the UI feel
+/// like it was running at 3-5 fps. Looking the handle up once and asking
+/// Windows about that single window is microseconds.
+fn cached_main_window() -> HWND {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+    static HANDLE: AtomicIsize = AtomicIsize::new(0);
+    static LOOKUP: Mutex<()> = Mutex::new(());
+    /// Milliseconds since process start of the last failed search. A failed
+    /// lookup (the window does not exist yet, or the title ever differs)
+    /// must not turn back into one full enumeration per frame; retry at most
+    /// twice a second until the handle is found.
+    static LAST_FAIL_MS: AtomicU64 = AtomicU64::new(0);
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let now_ms = || START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
 
-    unsafe extern "system" fn probe(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
-        let me = lparam.0 as u32;
+    let stored = HANDLE.load(Ordering::Relaxed);
+    if stored != 0 {
+        let hwnd = HWND(stored as *mut core::ffi::c_void);
+        unsafe {
+            if IsWindow(Some(hwnd)).as_bool() {
+                return hwnd;
+            }
+        }
+        HANDLE.store(0, Ordering::Relaxed);
+    }
+    let last_fail = LAST_FAIL_MS.load(Ordering::Relaxed);
+    if last_fail != 0 && now_ms().saturating_sub(last_fail) < 500 {
+        return HWND::default();
+    }
+
+    let _guard = LOOKUP.lock().unwrap_or_else(|e| e.into_inner());
+    let stored = HANDLE.load(Ordering::Relaxed);
+    if stored != 0 {
+        return HWND(stored as *mut core::ffi::c_void);
+    }
+
+    struct Search {
+        me: u32,
+        found: HWND,
+    }
+    unsafe extern "system" fn find(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+        let search = unsafe { &mut *(lparam.0 as *mut Search) };
         let mut pid: u32 = 0;
         unsafe {
             let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid != me {
+            if pid != search.me {
                 return true.into();
             }
             let mut class = [0u16; 64];
@@ -128,18 +164,41 @@ pub fn main_window_visible() -> bool {
             let mut text = [0u16; 64];
             let t = GetWindowTextW(hwnd, &mut text);
             if String::from_utf16_lossy(&text[..t.max(0) as usize]) == "Gaming Session" {
-                ANSWER.store(IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool(), Ordering::Relaxed);
+                search.found = hwnd;
+                return false.into();
             }
         }
         true.into()
     }
 
-    ANSWER.store(true, Ordering::Relaxed);
-    let me = std::process::id();
+    let mut search = Search {
+        me: std::process::id(),
+        found: HWND::default(),
+    };
     unsafe {
-        let _ = EnumWindows(Some(probe), LPARAM(me as isize));
+        let _ = EnumWindows(Some(find), LPARAM(&mut search as *mut Search as isize));
     }
-    ANSWER.load(Ordering::Relaxed)
+    if !search.found.0.is_null() {
+        HANDLE.store(search.found.0 as isize, Ordering::Relaxed);
+        LAST_FAIL_MS.store(0, Ordering::Relaxed);
+    } else {
+        LAST_FAIL_MS.store(now_ms().max(1), Ordering::Relaxed);
+    }
+    search.found
+}
+
+/// Is this process's main window actually on screen (not hidden to the tray
+/// and not minimised)?
+///
+/// egui's own viewport "visible" flag only reflects minimised/occluded state and
+/// never learns about a window hidden with `ShowWindow(SW_HIDE)`, so this asks
+/// Windows directly about the cached main window handle.
+pub fn main_window_visible() -> bool {
+    let hwnd = cached_main_window();
+    if hwnd.0.is_null() {
+        return true;
+    }
+    unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
 }
 
 /// Hand the pages this process no longer touches back to Windows.
@@ -1372,51 +1431,19 @@ unsafe fn raise_to_front(hwnd: HWND) {
 /// only act when something is actually wrong, instead of fighting the user's own
 /// moves once the window is properly on screen.
 pub fn main_window_needs_restore() -> bool {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static MISSING: AtomicBool = AtomicBool::new(false);
-    // The window text check is what separates our main window from the tray
-    // helper, and the title is exactly "Gaming Session".
-    const TITLE: &str = "Gaming Session";
-
-    unsafe extern "system" fn check(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
-        let me = lparam.0 as u32;
-        let mut pid: u32 = 0;
-        unsafe {
-            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid != me {
-                return true.into();
-            }
-            let mut class = [0u16; 64];
-            let n = GetClassNameW(hwnd, &mut class);
-            if String::from_utf16_lossy(&class[..n.max(0) as usize]).contains("Tray") {
-                return true.into();
-            }
-            let mut text = [0u16; 128];
-            let t = GetWindowTextW(hwnd, &mut text);
-            if !String::from_utf16_lossy(&text[..t.max(0) as usize]).contains(TITLE) {
-                return true.into();
-            }
-
-            let mut rect = RECT::default();
-            // A window parked at -32000 without WS_MINIMIZE has a rousing
-            // "normal" rect from IsIconic's point of view, so the off-screen
-            // check is what catches a start that came up minimised.
-            let offscreen = GetWindowRect(hwnd, &mut rect).is_ok()
-                && (rect.right - rect.left < 320 || rect.left <= -30000);
-            let iconic = IsIconic(hwnd).as_bool();
-            if offscreen || iconic {
-                MISSING.store(true, Ordering::Relaxed);
-            }
-        }
-        false.into()
+    let hwnd = cached_main_window();
+    if hwnd.0.is_null() {
+        return false;
     }
-
-    MISSING.store(false, Ordering::Relaxed);
-    let me = std::process::id();
     unsafe {
-        let _ = EnumWindows(Some(check), LPARAM(me as isize));
+        let mut rect = RECT::default();
+        // A window parked at -32000 without WS_MINIMIZE has a rousing
+        // "normal" rect from IsIconic's point of view, so the off-screen
+        // check is what catches a start that came up minimised.
+        let offscreen = GetWindowRect(hwnd, &mut rect).is_ok()
+            && (rect.right - rect.left < 320 || rect.left <= -30000);
+        offscreen || IsIconic(hwnd).as_bool()
     }
-    MISSING.load(Ordering::Relaxed)
 }
 
 /// Force this process's main window into a normal, visible, foreground state.

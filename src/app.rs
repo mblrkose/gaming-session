@@ -10,7 +10,7 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use eframe::egui;
 
 use crate::hotkey;
-use crate::model::{Config, LaunchSpec, TrackedApp, same_exe};
+use crate::model::{Config, LaunchSpec, TrackedApp, exe_key, same_exe};
 use crate::session::{self, StartReport};
 use crate::startup::{self, StartupApp};
 use crate::tray::{self, TrayEvent};
@@ -41,6 +41,9 @@ struct Row {
     shortcut: bool,
     /// Which priority group the row is shown in.
     kind: Kind,
+    /// Canonical identity (`model::exe_key`) of `exe`, precomputed so the
+    /// per-frame membership checks are plain string comparisons.
+    key: String,
 }
 
 /// Which part of the priority order a row belongs to. The order of the
@@ -96,6 +99,31 @@ impl Kind {
             Kind::Open => "Running now",
             Kind::StartupClosed => "Startup program, not running",
             Kind::Closed => "Not running — press Open to start it",
+        }
+    }
+}
+
+/// The formatted parts of one row that stay the same between scans: the
+/// lowercase name and path for searching, and the hover text. Recomputing
+/// these on every frame (every keystroke in the search box) was wasted work;
+/// and the per-frame clone is gone too — rows are borrowed, not copied.
+#[derive(Clone)]
+struct RowText {
+    display_lower: String,
+    exe_lower: String,
+    hover: String,
+}
+
+impl RowText {
+    fn of(row: &Row) -> Self {
+        Self {
+            display_lower: row.display.to_lowercase(),
+            exe_lower: row.exe.to_lowercase(),
+            hover: if row.source.is_empty() {
+                row.exe.clone()
+            } else {
+                format!("{}\n{}", row.exe, row.source)
+            },
         }
     }
 }
@@ -205,6 +233,8 @@ pub struct App {
     /// the chosen sort. Rebuilt whenever the scan, the startup list or the
     /// sort changes.
     rows: Vec<Row>,
+    /// Per-row search text, same order as `rows`.
+    row_texts: Vec<RowText>,
 
     search: String,
     /// Which list the main column shows: what is running now, or every known
@@ -301,6 +331,7 @@ impl App {
             background: Vec::new(),
             others: Vec::new(),
             rows: Vec::new(),
+            row_texts: Vec::new(),
             shortcut_exes: Vec::new(),
             search: String::new(),
             sort_mode: SortMode::Priority,
@@ -431,6 +462,7 @@ impl App {
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| p.name.clone());
             let has_tray_icon = tray.iter().any(|t| same_exe(t, &exe));
+            let key = exe_key(&exe);
             let row = Row {
                 exe: exe.clone(),
                 display,
@@ -443,6 +475,7 @@ impl App {
                 has_window: p.has_window && !has_tray_icon,
                 shortcut: demo::has_shortcut(&self.shortcut_exes, &exe),
                 kind: if has_tray_icon { Kind::Tray } else { Kind::Open },
+                key,
             };
             // A tray app is the kind this tool exists for, whatever its name.
             // A named "background" app that currently shows a window (Firefox,
@@ -495,24 +528,30 @@ impl App {
     /// closed. Each row is tagged with its [`Kind`] so the UI can colour it and
     /// so the user can sort by priority, name, or running-first.
     fn rebuild_list(&mut self) {
-        let tray: Vec<String> = self.tray_exes.clone();
-        let tracked: Vec<(String, String)> = self
+        // Every identity check below compares precomputed keys; running
+        // `same_exe` (which lowercases and allocates) hundreds of times here
+        // and then again in every frame was a measurable slice of frame time.
+        let tray_keys: Vec<String> = self.tray_exes.iter().map(|t| exe_key(t)).collect();
+        let me_key = exe_key(&win::current_exe().to_string_lossy());
+        let tracked: Vec<(String, String, String)> = self
             .config
             .tracked
             .iter()
             .filter(|a| a.enabled)
-            .map(|a| (a.exe.clone(), a.display.clone()))
+            .map(|a| (a.exe.clone(), a.display.clone(), exe_key(&a.exe)))
             .collect();
+        let startup_keys: Vec<String> = self.startup.iter().map(|a| exe_key(&a.exe)).collect();
+        let shortcut_keys: Vec<String> = self.shortcut_exes.iter().map(|s| exe_key(s)).collect();
         let remembered: Vec<LaunchSpec> = crate::model::remembered_load();
 
         let mut rows: Vec<Row> = Vec::new();
         let mut seen: Vec<String> = Vec::new();
         let push = |row: Row, seen: &mut Vec<String>, rows: &mut Vec<Row>| {
-            if row.running && seen.iter().any(|e| same_exe(e, &row.exe)) {
+            if row.running && seen.contains(&row.key) {
                 return;
             }
             if row.running {
-                seen.push(row.exe.clone());
+                seen.push(row.key.clone());
             }
             rows.push(row);
         };
@@ -521,7 +560,8 @@ impl App {
         // startup entries handled below.
         for p in &self.procs {
             let exe = p.exe_str();
-            if same_exe(&exe, &win::current_exe().to_string_lossy()) {
+            let key = exe_key(&exe);
+            if key == me_key {
                 continue;
             }
             let display = p
@@ -529,8 +569,8 @@ impl App {
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| p.name.clone());
-            let has_tray_icon = tray.iter().any(|t| same_exe(t, &exe));
-            let is_startup = self.startup.iter().any(|a| same_exe(&a.exe, &exe));
+            let has_tray_icon = tray_keys.contains(&key);
+            let is_startup = startup_keys.contains(&key);
             let kind = if has_tray_icon {
                 Kind::Tray
             } else if is_startup {
@@ -538,6 +578,7 @@ impl App {
             } else {
                 Kind::Open
             };
+            let shortcut = shortcut_keys.contains(&key);
             push(
                 Row {
                     exe,
@@ -549,8 +590,9 @@ impl App {
                     closable: p.closable,
                     tray: has_tray_icon,
                     has_window: p.has_window && !has_tray_icon,
-                    shortcut: demo::has_shortcut(&self.shortcut_exes, &p.exe_str()),
+                    shortcut,
                     kind,
+                    key,
                 },
                 &mut seen,
                 &mut rows,
@@ -558,39 +600,50 @@ impl App {
         }
 
         // Startup programs that are not running (or that were shadowed above).
-        for a in &self.startup {
-            if a.running && seen.iter().any(|e| same_exe(e, &a.exe)) {
-                // Already present as a running row; nothing to add, but make
-                // sure its kind reflects the startup origin.
+        for (a, key) in self.startup.iter().zip(startup_keys.iter()) {
+            let running_row = seen.contains(key);
+            if a.running && running_row {
                 continue;
             }
+            let closable = self
+                .procs
+                .iter()
+                .any(|p| p.closable && exe_key(&p.exe_str()) == *key);
             rows.push(Row {
                 exe: a.exe.clone(),
                 display: a.name.clone(),
                 args: a.args.clone(),
                 cwd: a.cwd.clone(),
                 source: a.source.clone(),
-                running: a.running,
-                closable: self.procs.iter().any(|p| p.closable && same_exe(&p.exe_str(), &a.exe)),
+                running: a.running && running_row,
+                closable,
                 tray: a.tray,
                 has_window: false,
-                shortcut: demo::has_shortcut(&self.shortcut_exes, &a.exe),
-                kind: if a.tray { Kind::Tray } else if a.running { Kind::StartupRunning } else { Kind::StartupClosed },
+                shortcut: shortcut_keys.contains(key),
+                kind: if a.tray && running_row {
+                    Kind::Tray
+                } else if a.running && running_row {
+                    Kind::StartupRunning
+                } else {
+                    Kind::StartupClosed
+                },
+                key: key.clone(),
             });
         }
 
         // Selected apps and remembered apps that are not running.
-        let mut closed_candidates: Vec<(String, String)> = tracked.clone();
+        let mut closed_candidates: Vec<(String, String, String)> = tracked.clone();
         for spec in &remembered {
-            if !closed_candidates.iter().any(|(e, _)| same_exe(e, &spec.exe)) {
-                closed_candidates.push((spec.exe.clone(), session::short_name(&spec.exe)));
+            let key = exe_key(&spec.exe);
+            if !closed_candidates.iter().any(|(_, _, k)| *k == key) {
+                closed_candidates.push((spec.exe.clone(), session::short_name(&spec.exe), key));
             }
         }
-        for (exe, display) in closed_candidates {
-            if seen.iter().any(|e| same_exe(e, &exe)) {
+        for (exe, display, key) in closed_candidates {
+            if seen.contains(&key) {
                 continue;
             }
-            seen.push(exe.clone());
+            seen.push(key.clone());
             rows.push(Row {
                 exe: exe.clone(),
                 display,
@@ -601,8 +654,9 @@ impl App {
                 closable: false,
                 tray: false,
                 has_window: false,
-                shortcut: demo::has_shortcut(&self.shortcut_exes, &exe),
+                shortcut: shortcut_keys.contains(&key),
                 kind: Kind::Closed,
+                key,
             });
         }
 
@@ -610,11 +664,14 @@ impl App {
         // closed startup, closed; name breaks ties. Other sorts keep the
         // running rows above closed ones so the list always reads naturally.
         match self.sort_mode {
-            SortMode::Priority => rows.sort_by_key(|r| (r.kind, r.display.to_lowercase())),
-            SortMode::Name => rows.sort_by_key(|r| (r.display.to_lowercase(), r.kind)),
-            SortMode::RunningFirst => rows.sort_by_key(|r| (!r.running, r.display.to_lowercase())),
+            SortMode::Priority => rows.sort_by_cached_key(|r| (r.kind, r.display.to_lowercase())),
+            SortMode::Name => rows.sort_by_cached_key(|r| (r.display.to_lowercase(), r.kind)),
+            SortMode::RunningFirst => {
+                rows.sort_by_cached_key(|r| (!r.running, r.display.to_lowercase()))
+            }
         }
         self.rows = rows;
+        self.row_texts = self.rows.iter().map(RowText::of).collect();
     }
 
     fn enabled_count(&self) -> usize {
@@ -1071,12 +1128,16 @@ impl App {
     }
 
     /// How many enabled apps in the selected set are not running right now.
+    ///
+    /// Uses canonical keys computed once per call; with plain `same_exe` this
+    /// ran a lowercase + replace per tracked app per process on every frame.
     fn closed_selected_count(&self) -> usize {
+        let proc_keys: Vec<String> = self.procs.iter().map(|p| exe_key(&p.exe_str())).collect();
         self.config
             .tracked
             .iter()
             .filter(|a| a.enabled)
-            .filter(|a| !self.procs.iter().any(|p| same_exe(&p.exe_str(), &a.exe)))
+            .filter(|a| !proc_keys.contains(&exe_key(&a.exe)))
             .count()
     }
 
@@ -1153,23 +1214,31 @@ impl App {
         let busy = self.busy.is_some();
         let height = (ui.available_height() - 10.0).max(40.0);
         // Per selected app: is it running, and can it actually be closed?
-        let state = |exe: &str| -> (bool, bool) {
-            let matches: Vec<&ProcInfo> = self
-                .procs
-                .iter()
-                .filter(|p| same_exe(&p.exe_str(), exe))
-                .collect();
-            let up = !matches.is_empty();
-            let closable = matches.iter().any(|p| p.closable);
+        // Process keys are computed once for the whole frame.
+        let proc_keys: Vec<(String, bool)> = self
+            .procs
+            .iter()
+            .map(|p| (exe_key(&p.exe_str()), p.closable))
+            .collect();
+        let state = |key: &str| -> (bool, bool) {
+            let mut up = false;
+            let mut closable = false;
+            for (k, can_close) in &proc_keys {
+                if k == key {
+                    up = true;
+                    closable |= *can_close;
+                }
+            }
             (up, closable)
         };
+        let tracked_keys: Vec<String> = self.config.tracked.iter().map(|a| exe_key(&a.exe)).collect();
 
         egui::ScrollArea::vertical()
             .id_salt("selected")
             .max_height(height)
             .show(ui, |ui| {
-                for app in &mut self.config.tracked {
-                    let (up, closable) = state(&app.exe);
+                for (app, key) in self.config.tracked.iter_mut().zip(tracked_keys.iter()) {
+                    let (up, closable) = state(key);
                     ui.horizontal(|ui| {
                         if ui.checkbox(&mut app.enabled, "").changed() {
                             dirty = true;
@@ -1267,12 +1336,21 @@ impl App {
         );
         ui.add_space(6.0);
 
+        // The lowercase name and path of each row were computed when the list
+        // was built; filtering is a plain substring test against them, so a
+        // frame never re-lowercases the whole list while the user types.
         let needle = self.search.to_lowercase();
-        let matches = |display: &str, exe: &str| {
-            needle.is_empty()
-                || display.to_lowercase().contains(&needle)
-                || exe.to_lowercase().contains(&needle)
-        };
+        let show_all = needle.is_empty();
+        let mut visible: Vec<usize> = Vec::with_capacity(self.rows.len());
+        for (i, t) in self.row_texts.iter().enumerate() {
+            if show_all || t.display_lower.contains(&needle) || t.exe_lower.contains(&needle) {
+                visible.push(i);
+            }
+        }
+        if visible.is_empty() {
+            ui.label(egui::RichText::new("No match.").weak());
+            return;
+        }
 
         // Collected first and applied after the closure ends: mutating `self`
         // inside the row loop would borrow it twice.
@@ -1280,20 +1358,10 @@ impl App {
         let mut toggle_one: Option<(String, bool)> = None;
         let mut open_row: Option<Row> = None;
         let busy = self.busy.is_some();
-        let tracked: Vec<String> = self.config.tracked.iter().map(|a| a.exe.clone()).collect();
-        let is_tracked = |exe: &str| tracked.iter().any(|t| same_exe(t, exe));
-
-        // The list is built once by `rebuild_list`, with each row's kind and
-        // order already decided; the panel only filters it by the search text.
-        let visible: Vec<&Row> = self
-            .rows
-            .iter()
-            .filter(|r| matches(&r.display, &r.exe))
-            .collect();
-        if visible.is_empty() {
-            ui.label(egui::RichText::new("No match.").weak());
-            return;
-        }
+        // Canonical keys once per frame; the old `same_exe` per row per
+        // tracked app allocated and lowercased every path, every frame.
+        let tracked_keys: Vec<String> = self.config.tracked.iter().map(|a| exe_key(&a.exe)).collect();
+        let is_tracked = |key: &str| tracked_keys.iter().any(|k| k == key);
 
         // Measured before the scroll area opens: inside it the width is
         // unbounded, so a row that right-aligned against "everything left over"
@@ -1308,7 +1376,9 @@ impl App {
             .auto_shrink([false, false])
             .show_rows(ui, ROW_HEIGHT, visible.len(), |ui, range| {
                 for i in range {
-                    let row = visible[i];
+                    let vi = visible[i];
+                    let row = &self.rows[vi];
+                    let text = &self.row_texts[vi];
                     let show_heading =
                         self.sort_mode == SortMode::Priority && last_kind != Some(row.kind);
                     last_kind = Some(row.kind);
@@ -1329,11 +1399,7 @@ impl App {
                     }
 
                     let text_color = row.kind.color(ui.visuals());
-                    let hover = if row.source.is_empty() {
-                        row.exe.clone()
-                    } else {
-                        format!("{}\n{}", row.exe, row.source)
-                    };
+                    let hover = &text.hover;
                     let can_close = row.running && row.closable;
                     let can_open = !row.running;
 
@@ -1388,7 +1454,7 @@ impl App {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if is_tracked(&row.exe) {
+                                    if is_tracked(&row.key) {
                                         ui.label(egui::RichText::new("in set").weak().small());
                                     } else if ui
                                         .small_button("+")
